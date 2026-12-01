@@ -3,14 +3,16 @@ import './App.css'
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000/api').replace(/\/$/, '')
 
-async function apiRequest(path, options = {}) {
+async function apiRequest(path, options = {}, token = localStorage.getItem('forma_auth_token')) {
   let response
+  const { headers, ...requestOptions } = options
   try {
     response = await fetch(`${API_URL}${path}`, {
-      ...options,
+      ...requestOptions,
       headers: {
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...options.headers,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...headers,
       },
     })
   } catch (error) {
@@ -28,6 +30,98 @@ async function apiRequest(path, options = {}) {
   const result = await response.json()
   if (!response.ok) throw new Error(result.error || 'The request could not be completed.')
   return result.data
+}
+
+function AuthPage({ onAuthenticate }) {
+  const [isSignup, setIsSignup] = useState(false)
+  const [form, setForm] = useState({ name: '', email: '', password: '' })
+  const [error, setError] = useState('')
+  const [isSubmitting, setIsSubmitting] = useState(false)
+
+  function updateField(event) {
+    const { name, value } = event.target
+    setForm((current) => ({ ...current, [name]: value }))
+  }
+
+  async function submitForm(event) {
+    event.preventDefault()
+    setError('')
+    setIsSubmitting(true)
+    try {
+      await onAuthenticate(form, isSignup)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  function changeMode(signup) {
+    setIsSignup(signup)
+    setError('')
+  }
+
+  return (
+    <main className="auth-page">
+      <section className="auth-card" aria-label={isSignup ? 'Create account' : 'Sign in'}>
+        <aside className="auth-aside">
+          <a className="brand auth-brand" href="/" aria-label="Forma home">
+            <span className="brand-mark">f.</span>
+            <span className="brand-name">forma<span className="brand-period">.</span></span>
+          </a>
+          <div className="auth-aside-copy">
+            <span className="auth-kicker">YOUR WORKSPACE, IN FOCUS</span>
+            <h1>Good work starts with a clear view.</h1>
+            <p>Sign in securely to continue to your store dashboard.</p>
+          </div>
+          <span className="auth-aside-note">Simple tools. Thoughtful work.</span>
+        </aside>
+        <div className="auth-content">
+          <div className="auth-heading">
+            <span className="auth-lock" aria-hidden="true"><Icon name="users" size={19} /></span>
+            <h2>{isSignup ? 'Create your account' : 'Welcome back'}</h2>
+            <p>{isSignup ? 'Get started with your Forma workspace.' : 'Enter your details to sign in to your account.'}</p>
+          </div>
+          {error && <p className="api-error auth-error" role="alert">{error}</p>}
+          <form className="auth-form" onSubmit={submitForm}>
+            {isSignup && (
+              <label>
+                Full name
+                <input name="name" autoComplete="name" required maxLength="100" value={form.name} onChange={updateField} />
+              </label>
+            )}
+            <label>
+              Email address
+              <input name="email" type="email" autoComplete="email" required maxLength="200" value={form.email} onChange={updateField} />
+            </label>
+            <label>
+              Password
+              <input
+                name="password"
+                type="password"
+                autoComplete={isSignup ? 'new-password' : 'current-password'}
+                required
+                minLength="8"
+                maxLength="72"
+                value={form.password}
+                onChange={updateField}
+              />
+            </label>
+            <button className="button button-primary auth-submit" type="submit" disabled={isSubmitting}>
+              {isSubmitting ? 'Please wait...' : isSignup ? 'Create account' : 'Sign in'}
+            </button>
+          </form>
+          <p className="auth-switch">
+            {isSignup ? 'Already have an account?' : 'New to Forma?'}
+            <button type="button" onClick={() => changeMode(!isSignup)} disabled={isSubmitting}>
+              {isSignup ? 'Sign in' : 'Create an account'}
+            </button>
+          </p>
+          <p className="auth-security">Your account is protected with encrypted passwords and secure sign-in.</p>
+        </div>
+      </section>
+    </main>
+  )
 }
 
 const navigation = [
@@ -262,6 +356,8 @@ function UsersPage({ users, loading, error, search, onAdd, onEdit, onDelete, del
 }
 
 function App() {
+  const [authUser, setAuthUser] = useState(null)
+  const [isAuthLoading, setIsAuthLoading] = useState(() => Boolean(localStorage.getItem('forma_auth_token')))
   const [activePage, setActivePage] = useState('Overview')
   const [period, setPeriod] = useState('30 days')
   const [search, setSearch] = useState('')
@@ -283,6 +379,27 @@ function App() {
   const currentPeriod = periods[period]
 
   useEffect(() => {
+    const token = localStorage.getItem('forma_auth_token')
+    if (!token) return undefined
+
+    let isMounted = true
+    apiRequest('/auth/me', {}, token)
+      .then((user) => {
+        if (isMounted) setAuthUser(user)
+      })
+      .catch(() => {
+        localStorage.removeItem('forma_auth_token')
+      })
+      .finally(() => {
+        if (isMounted) setIsAuthLoading(false)
+      })
+
+    return () => { isMounted = false }
+  }, [])
+
+  useEffect(() => {
+    if (!authUser) return undefined
+
     let isMounted = true
     apiRequest('/transactions')
       .then((data) => {
@@ -296,10 +413,10 @@ function App() {
       })
 
     return () => { isMounted = false }
-  }, [])
+  }, [authUser])
 
   useEffect(() => {
-    if (activePage !== 'Customers') return undefined
+    if (activePage !== 'Customers' || !authUser) return undefined
 
     let isMounted = true
     apiRequest('/users')
@@ -314,7 +431,26 @@ function App() {
       })
 
     return () => { isMounted = false }
-  }, [activePage])
+  }, [activePage, authUser])
+
+  async function authenticate(values, isSignup) {
+    const result = await apiRequest(
+      isSignup ? '/auth/signup' : '/auth/login',
+      { method: 'POST', body: JSON.stringify(values) },
+      null,
+    )
+    localStorage.setItem('forma_auth_token', result.token)
+    setAuthUser(result.user)
+  }
+
+  function signOut() {
+    localStorage.removeItem('forma_auth_token')
+    setAuthUser(null)
+    setActivePage('Overview')
+    setIsLoading(true)
+    setUsers([])
+    setTransactions([])
+  }
 
   const filteredTransactions = useMemo(() => transactions.filter((transaction) => (
     `${transaction.name} ${transaction.email} ${transaction.product} ${transaction.status}`.toLowerCase().includes(search.toLowerCase())
@@ -405,6 +541,14 @@ function App() {
       .format(new Date(`${date}T00:00:00Z`))
   }
 
+  if (isAuthLoading) {
+    return <main className="auth-loading" aria-label="Checking your sign-in"><span className="brand-mark">f.</span></main>
+  }
+
+  if (!authUser) {
+    return <AuthPage onAuthenticate={authenticate} />
+  }
+
   return (
     <div className="dashboard-shell">
       <aside className="sidebar">
@@ -446,10 +590,10 @@ function App() {
           <button className="nav-item" type="button" onClick={() => setActivePage('Settings')}><Icon name="settings" size={19} /><span>Settings</span></button>
           <button className="nav-item" type="button" onClick={() => setActivePage('Help center')}><Icon name="help" size={19} /><span>Help center</span></button>
           <div className="sidebar-divider" />
-          <button className="profile-button" type="button" onClick={() => setActivePage('Account')}>
-            <div className="profile-avatar">JD</div>
-            <span className="profile-copy"><strong>Jordan Davis</strong><span>jordan@studio.co</span></span>
-            <Icon name="more" size={18} />
+          <button className="profile-button" type="button" onClick={signOut} aria-label={`Sign out ${authUser.name}`}>
+            <div className="profile-avatar">{authUser.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</div>
+            <span className="profile-copy"><strong>{authUser.name}</strong><span>{authUser.email}</span></span>
+            <Icon name="logout" size={17} />
           </button>
         </div>
       </aside>
@@ -467,7 +611,9 @@ function App() {
               <Icon name="bell" size={19} />
               <span className="notification-dot" />
             </button>
-            <div className="top-avatar" aria-label="Jordan Davis">JD</div>
+            <div className="top-avatar" aria-label={`${authUser.name} account`}>
+              {authUser.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}
+            </div>
           </div>
         </header>
 
@@ -488,7 +634,7 @@ function App() {
           <section className="page-heading">
             <div>
               <div className="eyebrow"><span className="live-dot" /> MONDAY, JUNE 30, 2025</div>
-              <h1>{activePage === 'Overview' ? 'Good morning, Jordan' : activePage}</h1>
+              <h1>{activePage === 'Overview' ? `Good morning, ${authUser.name.split(/\s+/)[0]}` : activePage}</h1>
               <p>Here&apos;s what&apos;s happening with your store today.</p>
             </div>
             <div className="heading-actions">

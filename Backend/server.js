@@ -2,6 +2,8 @@ require('dotenv').config()
 
 const cors = require('cors')
 const express = require('express')
+const bcrypt = require('bcryptjs')
+const jwt = require('jsonwebtoken')
 const mongoose = require('mongoose')
 
 const app = express()
@@ -31,6 +33,50 @@ const userSchema = new mongoose.Schema({
 
 const usersDatabase = mongoose.connection.useDb('Users')
 const User = usersDatabase.model('User', userSchema, 'details')
+
+const authUserSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true, maxlength: 100 },
+  email: {
+    type: String,
+    required: true,
+    trim: true,
+    lowercase: true,
+    maxlength: 200,
+    match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+    unique: true,
+  },
+  passwordHash: { type: String, required: true, select: false },
+}, { timestamps: true })
+
+const AuthUser = usersDatabase.model('AuthUser', authUserSchema, 'user-info')
+
+function createAuthToken(userId) {
+  return jwt.sign({ sub: userId }, process.env.JWT_SECRET, { expiresIn: '1d' })
+}
+
+function serializeAuthUser(user) {
+  return { id: user._id.toString(), name: user.name, email: user.email }
+}
+
+function requireAuth(req, res, next) {
+  const authorization = req.get('authorization') || ''
+  const [scheme, token] = authorization.split(' ')
+
+  if (scheme !== 'Bearer' || !token) {
+    return res.status(401).json({ error: 'Sign in to continue.' })
+  }
+
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET)
+    if (typeof payload.sub !== 'string') {
+      return res.status(401).json({ error: 'Your session is invalid. Please sign in again.' })
+    }
+    req.authUserId = payload.sub
+    next()
+  } catch {
+    res.status(401).json({ error: 'Your session is invalid or expired. Please sign in again.' })
+  }
+}
 
 function getTransactionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -66,6 +112,59 @@ function getUserFields(body) {
 
 app.use(cors())
 app.use(express.json())
+
+app.post('/api/auth/signup', async (req, res) => {
+  const { name, email, password } = req.body || {}
+  const normalizedName = typeof name === 'string' ? name.trim() : ''
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
+
+  if (!normalizedName || normalizedName.length > 100) {
+    return res.status(400).json({ error: 'Enter a name between 1 and 100 characters.' })
+  }
+  if (normalizedEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return res.status(400).json({ error: 'Enter a valid email address.' })
+  }
+  if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters and no more than 72 bytes.' })
+  }
+
+  const passwordHash = await bcrypt.hash(password, 12)
+  const user = await AuthUser.create({ name: normalizedName, email: normalizedEmail, passwordHash })
+  res.status(201).json({
+    data: { user: serializeAuthUser(user), token: createAuthToken(user._id.toString()) },
+  })
+})
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body || {}
+  if (
+    typeof email !== 'string'
+    || typeof password !== 'string'
+    || Buffer.byteLength(password, 'utf8') > 72
+  ) {
+    return res.status(400).json({ error: 'Enter your email and password.' })
+  }
+
+  const user = await AuthUser.findOne({ email: email.trim().toLowerCase() }).select('+passwordHash')
+  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+    return res.status(401).json({ error: 'Email or password is incorrect.' })
+  }
+
+  res.json({
+    data: { user: serializeAuthUser(user), token: createAuthToken(user._id.toString()) },
+  })
+})
+
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  const user = await AuthUser.findById(req.authUserId)
+  if (!user) {
+    return res.status(401).json({ error: 'Your account could not be found. Please sign in again.' })
+  }
+  res.json({ data: serializeAuthUser(user) })
+})
+
+app.use('/api/transactions', requireAuth)
+app.use('/api/users', requireAuth)
 
 app.get('/api/transactions', async (req, res) => {
   const transactions = await Transaction.find().sort({ createdAt: -1 })
@@ -140,19 +239,28 @@ app.use((error, req, res, next) => {
     || error.name === 'CastError'
     || error.type === 'entity.parse.failed'
     || error.name === 'StrictModeError'
-  const status = error.status || (isClientError ? 400 : 500)
+  const status = error.code === 11000 ? 409 : error.status || (isClientError ? 400 : 500)
 
   if (status >= 500) {
     console.error(error)
   }
 
   res.status(status).json({
-    error: status >= 500 ? 'Internal server error.' : error.message,
+    error: status >= 500
+      ? 'Internal server error.'
+      : error.code === 11000
+        ? 'An account with this email already exists.'
+        : error.message,
   })
 })
 
 if (!process.env.MONGODB_URI) {
   console.error('MONGODB_URI is required. Add it to Backend/.env.')
+  process.exit(1)
+}
+
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+  console.error('JWT_SECRET must be set to a secret of at least 32 characters in Backend/.env.')
   process.exit(1)
 }
 
